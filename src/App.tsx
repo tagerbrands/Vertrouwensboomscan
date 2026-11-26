@@ -1,10 +1,10 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import * as htmlToImage from 'html-to-image';
 import { categoriesNl, categoriesEn, Category, Instrument } from './data';
 import { translations } from './translations';
 import { Radar, RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, ResponsiveContainer, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, Cell, ReferenceLine, ScatterChart, Scatter, ZAxis, ReferenceArea } from 'recharts';
-import { ArrowUp, ArrowDown, CheckCircle2, AlertCircle, Info, GripVertical, Download, Star, User, Calendar, MessageSquare, Moon, Sun, Languages, FileSpreadsheet, Users, X, FileText, Printer, ArrowRight } from 'lucide-react';
-import { exportScanToExcel, exportDetailedReportToExcel, exportBorgingsagendaToExcel } from './excelUtils';
+import { ArrowUp, ArrowDown, CheckCircle2, AlertCircle, Info, GripVertical, Download, Upload, Star, User, Calendar, MessageSquare, Moon, Sun, Languages, FileSpreadsheet, Users, X, FileText, Printer, ArrowRight } from 'lucide-react';
+import { exportScanToExcel, exportDetailedReportToExcel, exportBorgingsagendaToExcel, parseExcelScan } from './excelUtils';
 import { GroupAnalysis } from './GroupAnalysis';
 
 // Helper to load state from localStorage
@@ -34,7 +34,8 @@ export default function App() {
   const [showExportModal, setShowExportModal] = useState(false);
   const [exportName, setExportName] = useState(() => loadState('borging_userName', ''));
   const [exportToast, setExportToast] = useState(false);
-  const [toastInfo, setToastInfo] = useState<{ title: string; desc: string }>({ title: '', desc: '' });
+  const [toastInfo, setToastInfo] = useState<{ title: string; desc: string; isError?: boolean }>({ title: '', desc: '' });
+  const importFileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     localStorage.setItem('borging_userName', JSON.stringify(exportName));
@@ -723,6 +724,104 @@ export default function App() {
     setTimeout(() => setExportToast(false), 3500);
   };
 
+  const handleImportExcel = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const file = files[0];
+    try {
+      const parsed = await parseExcelScan(file, 0);
+      const hasInstruments = Object.keys(parsed.instrumentChoices || {}).length > 0;
+      const hasCategories = Object.keys(parsed.categoryStats || {}).length > 0;
+
+      if (!hasInstruments && !hasCategories) {
+        setToastInfo({
+          title: tLang.importErrorTitle,
+          desc: tLang.importErrorDesc,
+          isError: true,
+        });
+        setExportToast(true);
+        setTimeout(() => setExportToast(false), 4000);
+        return;
+      }
+
+      const newDoeIk: Record<string, boolean> = {};
+      const newVergtActie: Record<string, boolean> = {};
+      const newNietNodig: Record<string, boolean> = {};
+
+      Object.entries(parsed.instrumentChoices || {}).forEach(([id, choice]) => {
+        if (choice === 'DOEN_WE') newDoeIk[id] = true;
+        else if (choice === 'VERGT_ACTIE') newVergtActie[id] = true;
+        else if (choice === 'NIET_NODIG') newNietNodig[id] = true;
+      });
+
+      const newConfidence: Record<string, number> = {};
+      const newComments: Record<string, string> = {};
+      Object.entries(parsed.categoryStats || {}).forEach(([catId, stats]) => {
+        if (stats.confidenceScore > 0) {
+          newConfidence[catId] = stats.confidenceScore;
+        }
+        if (stats.comment && stats.comment.trim()) {
+          newComments[catId] = stats.comment;
+        }
+      });
+
+      const newActionDetails: Record<string, { owner: string; deadline: string }> = {};
+      Object.entries(parsed.actionDetails || {}).forEach(([instId, det]) => {
+        const ownerVal = det.owner || det.who || '';
+        const deadlineVal = det.deadline || '';
+        if (ownerVal || deadlineVal) {
+          newActionDetails[instId] = {
+            owner: ownerVal,
+            deadline: deadlineVal,
+          };
+        }
+      });
+
+      const vergtActieIds = Object.keys(newVergtActie).filter(id => newVergtActie[id]);
+      let newAgendaOrder: string[] = [];
+      if (parsed.agendaOrder && parsed.agendaOrder.length > 0) {
+        newAgendaOrder = parsed.agendaOrder.filter(id => newVergtActie[id]);
+        vergtActieIds.forEach(id => {
+          if (!newAgendaOrder.includes(id)) newAgendaOrder.push(id);
+        });
+      } else {
+        newAgendaOrder = vergtActieIds;
+      }
+
+      setCheckedDoeIk(newDoeIk);
+      setCheckedVergtActie(newVergtActie);
+      setCheckedNietNodig(newNietNodig);
+      setConfidence(newConfidence);
+      setCategoryComments(newComments);
+      setActionDetails(newActionDetails);
+      setAgendaOrder(newAgendaOrder);
+      setShowCommentInput({});
+
+      if (parsed.name && parsed.name !== 'Anoniem' && parsed.name !== 'Anonymous') {
+        setExportName(parsed.name);
+      }
+
+      setToastInfo({
+        title: tLang.importSuccessTitle,
+        desc: tLang.importSuccessDesc,
+      });
+      setExportToast(true);
+      setTimeout(() => setExportToast(false), 3500);
+    } catch (err) {
+      console.error("Failed to import Excel scan:", err);
+      setToastInfo({
+        title: tLang.importErrorTitle,
+        desc: tLang.importErrorDesc,
+        isError: true,
+      });
+      setExportToast(true);
+      setTimeout(() => setExportToast(false), 4000);
+    } finally {
+      if (importFileInputRef.current) {
+        importFileInputRef.current.value = '';
+      }
+    }
+  };
+
   const handleExportGroupExcel = handleExportExcel;
   const handleExportDetailedReportExcel = handleExportExcel;
 
@@ -748,12 +847,12 @@ export default function App() {
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-sans pb-20 transition-colors">
       {/* Header */}
-      <header className="bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 sticky top-0 z-10 shadow-sm py-4 transition-colors">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col gap-4">
+      <header className="bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 sticky top-0 z-10 shadow-sm py-3 transition-colors">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col gap-2.5">
           <h1 className="text-2xl font-bold text-slate-800 dark:text-white text-center">{tLang.title}</h1>
           
-          <div className="flex items-center justify-between w-full mt-1">
-            <div className="flex items-center gap-2 print:hidden">
+          <div className="relative flex items-center justify-between md:justify-center w-full min-h-[2.25rem]">
+            <div className="flex items-center gap-2 md:absolute md:left-0 print:hidden">
               <button
                 onClick={toggleDarkMode}
                 className="p-2 rounded-lg text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800 transition-colors"
@@ -775,25 +874,42 @@ export default function App() {
               <a href="#resultaten" className="text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white">{tLang.resultaten}</a>
               <a href="#agenda" className="text-sm font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white">{tLang.agenda}</a>
             </nav>
-            <div className="flex items-center gap-2 print:hidden">
-              <button 
-                onClick={() => setShowExportModal(true)}
-                className="flex items-center gap-2 bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-600 shadow-sm transition-colors cursor-pointer"
-                title={tLang.exportReport}
-              >
-                <Download className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                <span>{tLang.exportReport}</span>
-              </button>
+          </div>
 
-              <button
-                onClick={() => setShowGroupAnalysis(true)}
-                className="flex items-center gap-2 bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-600 shadow-sm transition-colors cursor-pointer"
-                title={tLang.groepsanalyse}
-              >
-                <Users className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-                <span>{tLang.groepsanalyse}</span>
-              </button>
-            </div>
+          <div className="flex items-center justify-center gap-2 sm:gap-3 flex-wrap print:hidden">
+            <input
+              type="file"
+              ref={importFileInputRef}
+              onChange={(e) => handleImportExcel(e.target.files)}
+              accept=".xlsx,.xls"
+              className="hidden"
+            />
+            <button
+              onClick={() => importFileInputRef.current?.click()}
+              className="flex items-center gap-2 bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-600 shadow-sm transition-colors cursor-pointer"
+              title={tLang.importBtn}
+            >
+              <Upload className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <span>{tLang.importBtn}</span>
+            </button>
+
+            <button 
+              onClick={() => setShowExportModal(true)}
+              className="flex items-center gap-2 bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-600 shadow-sm transition-colors cursor-pointer"
+              title={tLang.exportReport}
+            >
+              <Download className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <span>{tLang.exportReport}</span>
+            </button>
+
+            <button
+              onClick={() => setShowGroupAnalysis(true)}
+              className="flex items-center gap-2 bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 text-sm font-medium hover:bg-slate-50 dark:hover:bg-slate-600 shadow-sm transition-colors cursor-pointer"
+              title={tLang.groepsanalyse}
+            >
+              <Users className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <span>{tLang.groepsanalyse}</span>
+            </button>
           </div>
         </div>
       </header>
@@ -1576,10 +1692,14 @@ export default function App() {
         </div>
       )}
 
-      {/* Export Success Toast */}
+      {/* Export / Import Status Toast */}
       {exportToast && (
         <div className="fixed bottom-6 right-6 z-50 bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 px-4 py-3 rounded-xl shadow-xl flex items-center gap-3 border border-slate-700 dark:border-slate-200 animate-in slide-in-from-bottom-5 duration-200">
-          <CheckCircle2 className="w-5 h-5 text-emerald-400 dark:text-emerald-600 shrink-0" />
+          {toastInfo.isError ? (
+            <AlertCircle className="w-5 h-5 text-rose-400 dark:text-rose-600 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-5 h-5 text-emerald-400 dark:text-emerald-600 shrink-0" />
+          )}
           <div className="text-xs">
             <p className="font-bold">{toastInfo.title || (isEnglish ? "Export successful!" : "Export geslaagd!")}</p>
             <p className="text-slate-300 dark:text-slate-600">{toastInfo.desc || ""}</p>

@@ -4,6 +4,7 @@ import { Category } from './data';
 export interface ScanActionDetail {
   action?: string;
   who?: string;
+  owner?: string;
   deadline?: string;
 }
 
@@ -35,6 +36,7 @@ export interface ParticipantScan {
   }>;
   instrumentChoices: Record<string, 'DOEN_WE' | 'VERGT_ACTIE' | 'NIET_NODIG' | 'NONE'>;
   actionDetails: Record<string, ScanActionDetail>;
+  agendaOrder?: string[];
   color: string;
 }
 
@@ -1088,6 +1090,7 @@ export function exportDetailedReportToExcel(data: DetailedReportExcelData): void
     categoryStats: categoryStatsJson,
     instrumentChoices: instrumentChoicesJson,
     actionDetails,
+    agendaOrder,
   };
 
   const wsRaw = XLSX.utils.aoa_to_sheet([
@@ -1171,6 +1174,7 @@ export async function parseExcelScan(file: File, index: number): Promise<Partici
           categoryStats,
           instrumentChoices,
           actionDetails,
+          agendaOrder: Array.isArray(parsed.agendaOrder) ? parsed.agendaOrder : undefined,
           color: getParticipantColor(index),
         };
       } catch (err) {
@@ -1179,8 +1183,23 @@ export async function parseExcelScan(file: File, index: number): Promise<Partici
     }
   }
 
-  // 2. Fallback: Parse Sheet "Overzicht" / "Summary" and "Instrumenten" / "Instruments"
-  const overzichtSheet = wb.Sheets["Overzicht"] || wb.Sheets["Summary"] || wb.Sheets[wb.SheetNames[0]];
+  // 2. Fallback: Parse Summary / Overzicht and Checklist / Instrumenten sheets
+  const overzichtSheet =
+    wb.Sheets["Overzicht & Resultaten"] ||
+    wb.Sheets["Summary & Results"] ||
+    wb.Sheets["Overzicht"] ||
+    wb.Sheets["Summary"] ||
+    wb.Sheets[wb.SheetNames[0]];
+
+  const parseNumOrPct = (val: any): number => {
+    if (typeof val === 'number') return val;
+    if (typeof val === 'string') {
+      const cleaned = parseFloat(val.replace('%', '').trim());
+      return isNaN(cleaned) ? 0 : cleaned;
+    }
+    return 0;
+  };
+
   if (overzichtSheet) {
     const rows: any[][] = XLSX.utils.sheet_to_json(overzichtSheet, { header: 1 });
     // Try to find participant name
@@ -1193,14 +1212,13 @@ export async function parseExcelScan(file: File, index: number): Promise<Partici
       }
     }
 
-    // Look for category rows (columns: ID, Name, inzet%, inzetCount, totalActive, confScore, conf%)
     const categoryIds = [
       "luk-kwaliteit",
       "portfoliocriteria",
       "kaders-procedures",
-      "besluitvorming",
-      "deskundigheid",
-      "systemen",
+      "organisatie",
+      "profiel-examinatoren",
+      "digitale-systemen",
       "fraudebeleid",
     ];
 
@@ -1209,30 +1227,36 @@ export async function parseExcelScan(file: File, index: number): Promise<Partici
       const firstCell = String(r[0]).trim();
       const matchedCat = categoryIds.find(cid => cid === firstCell);
       if (matchedCat) {
+        const confScore = Number(r[5]) || 0;
+        const commentVal = r.length >= 9 ? r[8] : r[7];
         categoryStats[matchedCat] = {
-          inzetPercentage: Number(r[2]) || 0,
+          inzetPercentage: parseNumOrPct(r[2]),
           inzetCount: Number(r[3]) || 0,
           totalActive: Number(r[4]) || 0,
-          confidenceScore: Number(r[5]) || 0,
-          confidencePercentage: Number(r[6]) || (Number(r[5]) ? Math.round((Number(r[5]) / 5) * 100) : 0),
-          comment: r[7] ? String(r[7]) : "",
+          confidenceScore: confScore,
+          confidencePercentage: parseNumOrPct(r[6]) || (confScore ? Math.round((confScore / 5) * 100) : 0),
+          comment: commentVal ? String(commentVal) : "",
         };
       }
     }
   }
 
-  // Parse Instruments sheet
-  const instSheet = wb.Sheets["Instrumenten"] || wb.Sheets["Instruments"] || (wb.SheetNames.length > 1 ? wb.Sheets[wb.SheetNames[1]] : null);
+  // Parse Instruments / Checklist sheet
+  const instSheet =
+    wb.Sheets["Volledige Zelfscan"] ||
+    wb.Sheets["Full Checklist"] ||
+    wb.Sheets["Instrumenten"] ||
+    wb.Sheets["Instruments"] ||
+    (wb.SheetNames.length > 1 ? wb.Sheets[wb.SheetNames[1]] : null);
+
   if (instSheet) {
     const rows: any[][] = XLSX.utils.sheet_to_json(instSheet, { header: 1 });
-    // Find rows with instrument ID like 'i1'..'i35'
+    const isFullChecklistSheet = wb.Sheets["Volledige Zelfscan"] === instSheet || wb.Sheets["Full Checklist"] === instSheet;
     for (const r of rows) {
       if (!r) continue;
-      // Instrument ID might be at column 3 (index 3) or somewhere in row
       const instIdCell = r.find((cell: any) => typeof cell === 'string' && /^i\d+$/.test(cell.trim()));
       if (instIdCell) {
         const id = String(instIdCell).trim();
-        // Look for status code or selection
         let status: 'DOEN_WE' | 'VERGT_ACTIE' | 'NIET_NODIG' | 'NONE' = 'NONE';
         const rowStr = r.map(c => String(c).toLowerCase()).join(" ");
         if (rowStr.includes("doen_we") || rowStr.includes("doen we") || rowStr.includes("we do this")) {
@@ -1244,11 +1268,19 @@ export async function parseExcelScan(file: File, index: number): Promise<Partici
         }
         instrumentChoices[id] = status;
 
-        // Action details if present
-        if (r[7] || r[8] || r[9]) {
+        if (isFullChecklistSheet) {
+          if (r[6] || r[7]) {
+            actionDetails[id] = {
+              who: r[6] ? String(r[6]) : undefined,
+              owner: r[6] ? String(r[6]) : undefined,
+              deadline: r[7] ? String(r[7]) : undefined,
+            };
+          }
+        } else if (r[7] || r[8] || r[9]) {
           actionDetails[id] = {
             action: r[7] ? String(r[7]) : undefined,
             who: r[8] ? String(r[8]) : undefined,
+            owner: r[8] ? String(r[8]) : undefined,
             deadline: r[9] ? String(r[9]) : undefined,
           };
         }
